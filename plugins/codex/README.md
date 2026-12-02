@@ -272,9 +272,11 @@ is the sign-in that `timetrakkr login` stores.
   cannot be read or has a usage record the CLI does not understand: Codex says
   that file is not a stable interface. The same applies for the rest of a
   session in which recorded time had to be dropped.
-- Subagents were not tested. Codex's documentation says they share the
-  parent's session id, so their tool activity should land inside the parent's
-  turn; that is unconfirmed.
+- Subagents are counted inside the parent's turn, not as agent time of their
+  own as on Claude Code. Codex's documentation says subagent hooks use the
+  parent's session id, so their tool activity lands in the parent's turn; this
+  plugin does not register Codex's `SubagentStart` or `SubagentStop`, and that
+  has not been tested end to end.
 - Nothing is recorded while the workspace has agent time switched off, and
   time from before it was switched on is never sent later. "Off" includes a
   workspace whose admin has not set a default agent rate yet, so time recorded

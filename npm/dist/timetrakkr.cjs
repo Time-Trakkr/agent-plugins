@@ -414,7 +414,7 @@ function readMapping(root) {
 }
 
 // packages/agent-cli/src/version.ts
-var CLI_VERSION = true ? "1.3.1" : "development";
+var CLI_VERSION = true ? "1.4.0" : "development";
 
 // packages/agent-cli/src/cloud-init.ts
 var MARK = "timetrakkr-cloud";
@@ -501,8 +501,8 @@ function nextSteps(choices) {
   return [
     "Next:",
     "  1. Commit .claude/settings.json.",
-    "  2. Under Integrations \u2192 Personal access tokens, create a token with Agent time only",
-    "     and For a cloud environment ticked.",
+    "  2. Under Account & security \u2192 Personal access tokens, create a token with",
+    "     Agent time only and For a cloud environment ticked.",
     "  3. In Claude Code on the web, edit the environment this repository uses and add a",
     `     network secret for ${host}: header Authorization, prefix Bearer, and the token as the value.`,
     "  4. Start a new session, on the environment that has the network secret.",
@@ -1408,6 +1408,9 @@ function ownedBy(session, identities) {
   const { identity, credentialId } = session;
   return typeof identity === "string" && identities.includes(identity) || typeof credentialId === "string" && identities.includes(credentialId);
 }
+function isTrackable(home, meta, credentials) {
+  return meta.mapping !== null && !meta.off && credentials.ok && ownedBy(meta, identitiesOf(home, credentials.credentials));
+}
 
 // packages/agent-cli/src/store.ts
 var import_node_fs8 = require("node:fs");
@@ -1801,6 +1804,8 @@ function toBody(item, summary, withEstimate, cloud) {
   return {
     host: meta.host,
     session_id: meta.sessionId,
+    // Only on a subagent, so every other post is exactly what it always was.
+    ...meta.subagentOf ? { parent_session_id: meta.subagentOf } : {},
     day: summary.day,
     active_seconds: Math.min(summary.activeSeconds, SECONDS_PER_DAY, windowSeconds(summary)),
     turn_count: Math.min(summary.turnCount, MAX_TURN_COUNT),
@@ -2000,15 +2005,20 @@ function mapClaudeCodeHook(event, payload) {
   if (!isSafeSessionId(sessionId) || typeof cwd !== "string" || cwd.length === 0) {
     return null;
   }
+  const subagent = isSafeSessionId(payload.agent_id) ? { agentId: payload.agent_id } : {};
   const signal = (kind) => ({
     type: "event",
     sessionId,
     cwd,
-    event: { kind }
+    event: { kind },
+    ...kind === "activity" ? subagent : {}
   });
   const transcriptPath = pathOf(payload.transcript_path);
   const transcript = transcriptPath ? { transcriptPath } : {};
   switch (event) {
+    case "SubagentStart":
+    case "SubagentStop":
+      return subagentSignal(event, sessionId, cwd, payload);
     case "SessionStart":
       return {
         type: "session_start",
@@ -2025,7 +2035,7 @@ function mapClaudeCodeHook(event, payload) {
       return signal("activity");
     case "PostToolUse": {
       const durationMs = durationOf(payload.duration_ms);
-      return durationMs === void 0 ? signal("activity") : { type: "event", sessionId, cwd, event: { kind: "activity", durationMs } };
+      return durationMs === void 0 ? signal("activity") : { type: "event", sessionId, cwd, event: { kind: "activity", durationMs }, ...subagent };
     }
     case "Notification":
       return payload.notification_type === "permission_prompt" ? signal("wait") : null;
@@ -2036,6 +2046,18 @@ function mapClaudeCodeHook(event, payload) {
     default:
       return null;
   }
+}
+function subagentSignal(event, sessionId, cwd, payload) {
+  const { agent_id: agentId, agent_type: agentType } = payload;
+  if (!isSafeSessionId(agentId) || typeof agentType !== "string" || agentType.length === 0) {
+    return null;
+  }
+  return {
+    type: event === "SubagentStart" ? "subagent_start" : "subagent_stop",
+    sessionId,
+    cwd,
+    agentId
+  };
 }
 
 // packages/agent-cli/src/hosts/codex.ts
@@ -2300,6 +2322,104 @@ function sessionStartLine(meta, credentials, config) {
   return `${NAME}: tracking to ${target}. Run "timetrakkr off" to stop.`;
 }
 
+// packages/agent-cli/src/subagents.ts
+function subagentSessionId(rootId, agentId) {
+  const id = `${rootId}.sub-${agentId}`;
+  return isSafeSessionId(id) ? id : null;
+}
+function isOpen(events) {
+  return events.at(-1)?.kind !== void 0 && events.at(-1)?.kind !== "turn_end";
+}
+function subagentMeta(parent, existing, sessionId, at) {
+  return {
+    ...existing ?? {
+      posted: {},
+      syncedBytes: 0,
+      unsent: false,
+      lastError: null,
+      estimate: null
+    },
+    version: 1,
+    host: parent.host,
+    sessionId,
+    cwd: parent.cwd,
+    root: parent.root,
+    repository: parent.repository,
+    branch: parent.branch,
+    mapping: parent.mapping,
+    untrackedReason: null,
+    identity: parent.identity ?? null,
+    credentialId: parent.credentialId ?? null,
+    off: parent.off,
+    model: parent.model,
+    subagentOf: parent.sessionId,
+    updatedAt: at
+  };
+}
+function startSubagent(rt, host, signal, at) {
+  const home = stateHome(rt.env);
+  const id = subagentSessionId(signal.sessionId, signal.agentId);
+  const parent = readMeta(home, host, currentSegmentId(home, host, signal.sessionId));
+  const credentials = readCredentials(rt.env);
+  if (!id || !parent || !isTrackable(home, parent, credentials) || !credentials.ok) {
+    return;
+  }
+  const config = peekConfig(home, credentials.credentials, at);
+  if (config?.ok === true && !config.enabled) {
+    return;
+  }
+  const existing = readMeta(home, host, id);
+  if (existing && isOpen(readLog(home, host, id).events)) {
+    return;
+  }
+  writeMeta(home, subagentMeta(parent, existing, id, at));
+  appendEvent(home, host, id, { kind: "turn_start", at });
+}
+async function stopSubagent(rt, host, signal, at, abort) {
+  const home = stateHome(rt.env);
+  const id = subagentSessionId(signal.sessionId, signal.agentId);
+  const existing = id ? readMeta(home, host, id) : null;
+  if (!id || !existing) {
+    return;
+  }
+  const auth = authSession(rt, home, at, abort);
+  const credentials = await auth.fresh();
+  if (!isTrackable(home, existing, credentials) || !credentials.ok) {
+    return;
+  }
+  writeMeta(home, { ...existing, updatedAt: at });
+  appendEvent(home, host, id, { kind: "turn_end", at });
+  await flush({
+    home,
+    env: rt.env,
+    now: at,
+    signal: abort,
+    own: { host, sessionId: id },
+    config: peekConfig(home, credentials.credentials, at),
+    renew: auth.renew
+  });
+}
+function handleSubagent(rt, host, signal, at, abort) {
+  if (signal.type === "subagent_start") {
+    startSubagent(rt, host, signal, at);
+    return Promise.resolve();
+  }
+  return stopSubagent(rt, host, signal, at, abort);
+}
+function noteSubagentActivity(rt, host, signal, at) {
+  if (signal.type !== "event" || signal.agentId === void 0) {
+    return;
+  }
+  const home = stateHome(rt.env);
+  const id = subagentSessionId(signal.sessionId, signal.agentId);
+  const meta = id ? readMeta(home, host, id) : null;
+  if (!id || !meta || meta.off || !isOpen(readLog(home, host, id).events)) {
+    return;
+  }
+  writeMeta(home, { ...meta, updatedAt: at });
+  appendEvent(home, host, id, { ...signal.event, at });
+}
+
 // packages/agent-cli/src/hook.ts
 var ADAPTERS = {
   "claude-code": mapClaudeCodeHook,
@@ -2347,9 +2467,6 @@ function reachesServer(signal) {
   return signal.type !== "event" || signal.event.kind === "turn_start" || signal.event.kind === "turn_end";
 }
 var FOREIGN_SESSION = "this session began under a different sign-in; start a new session to track it";
-function isTrackable(home, meta, credentials) {
-  return meta.mapping !== null && !meta.off && credentials.ok && ownedBy(meta, identitiesOf(home, credentials.credentials));
-}
 async function isForeign(run2, existing) {
   const { home, credentials, auth, at, signal } = run2;
   if (!credentials.ok || typeof existing.identity !== "string") {
@@ -2451,6 +2568,9 @@ async function handleHook(rt, host, event, signal = AbortSignal.timeout(NETWORK_
   if (!named) {
     return;
   }
+  if (named.type === "subagent_start" || named.type === "subagent_stop") {
+    return handleSubagent(rt, host, named, at, signal);
+  }
   const home = stateHome(rt.env);
   const segment = currentSegmentId(home, host, named.sessionId);
   const hookSignal = segment === named.sessionId ? named : { ...named, sessionId: segment };
@@ -2462,6 +2582,7 @@ async function handleHook(rt, host, event, signal = AbortSignal.timeout(NETWORK_
     await handleSignal(rt, host, opened, at, signal);
   }
   await handleSignal(rt, host, hookSignal, at, signal);
+  noteSubagentActivity(rt, host, named, at);
 }
 async function handleSignal(rt, host, hookSignal, at, signal) {
   const home = stateHome(rt.env);
@@ -2515,7 +2636,7 @@ function sessionFromEnvironment(rt, home) {
 }
 function mostRecentSessionHere(rt, home) {
   const root = findRepositoryRoot(rt.cwd);
-  const here = listMetas(home).filter((meta2) => meta2.cwd === rt.cwd || root !== null && meta2.root === root).sort((a, b) => b.updatedAt - a.updatedAt);
+  const here = listMetas(home).filter((meta2) => !meta2.subagentOf).filter((meta2) => meta2.cwd === rt.cwd || root !== null && meta2.root === root).sort((a, b) => b.updatedAt - a.updatedAt);
   const meta = here[0];
   return meta ? {
     host: meta.host,
@@ -3223,7 +3344,7 @@ async function logout(rt) {
     rt.out(`Signed out. The sign-in was revoked on the server.${environmentNote}`);
   } else {
     rt.out(
-      `Signed out on this machine. Revoking it on the server could not be confirmed (${revoked.error}); you can remove it under Integrations \u2192 Connected apps.${environmentNote}`
+      `Signed out on this machine. Revoking it on the server could not be confirmed (${revoked.error}); you can remove it under Account & security \u2192 Connected apps.${environmentNote}`
     );
   }
   return 0;

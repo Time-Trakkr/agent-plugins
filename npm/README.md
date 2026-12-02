@@ -52,13 +52,13 @@ choose one for a session. That list is the one your own project picker shows.
 It cannot read or change your time entries, reports, invoices or anything else
 in your workspace. It is kept in an owner-only file
 under `~/.timetrakkr`, renews itself, and lapses after 30 days without use. It
-is listed under Integrations → Connected apps in Time Trakkr as "Time Trakkr CLI on" and this
+is listed under Account & security → Connected apps in Time Trakkr as "Time Trakkr CLI on" and this
 computer's hostname, which is the one thing about the machine that signing in
 sends. `npx @timetrakkr/cli logout` revokes it.
 
 On a machine with no browser, set `TIMETRAKKR_TOKEN` to a personal access
-token created with **Agent time only** under Integrations → Personal access
-tokens, instead of signing in.
+token created with **Agent time only** under Account & security → Personal
+access tokens, instead of signing in.
 
 ## Commands
 
@@ -114,7 +114,7 @@ because you asked in plain words.
 
 A Claude Code cloud session does not load plugins. To measure its time:
 
-1. Create a personal access token under Integrations → Personal access tokens,
+1. Create a personal access token under Account & security → Personal access tokens,
    with **Agent time only** and **For a cloud environment** ticked.
 2. In Claude Code on the web, edit the environment the repository uses and add
    a network secret for your workspace's address: header `Authorization`,
