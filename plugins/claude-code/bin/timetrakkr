@@ -414,7 +414,7 @@ function readMapping(root) {
 }
 
 // packages/agent-cli/src/version.ts
-var CLI_VERSION = true ? "1.4.0" : "development";
+var CLI_VERSION = true ? "1.4.1" : "development";
 
 // packages/agent-cli/src/cloud-init.ts
 var MARK = "timetrakkr-cloud";
@@ -2406,6 +2406,14 @@ function handleSubagent(rt, host, signal, at, abort) {
   }
   return stopSubagent(rt, host, signal, at, abort);
 }
+function mayReopen(home, meta, rt, at) {
+  const credentials = readCredentials(rt.env);
+  if (!isTrackable(home, meta, credentials) || !credentials.ok) {
+    return false;
+  }
+  const config = peekConfig(home, credentials.credentials, at);
+  return !(config?.ok === true && !config.enabled);
+}
 function noteSubagentActivity(rt, host, signal, at) {
   if (signal.type !== "event" || signal.agentId === void 0) {
     return;
@@ -2413,8 +2421,14 @@ function noteSubagentActivity(rt, host, signal, at) {
   const home = stateHome(rt.env);
   const id = subagentSessionId(signal.sessionId, signal.agentId);
   const meta = id ? readMeta(home, host, id) : null;
-  if (!id || !meta || meta.off || !isOpen(readLog(home, host, id).events)) {
+  if (!id || !meta || meta.off) {
     return;
+  }
+  if (!isOpen(readLog(home, host, id).events)) {
+    if (!mayReopen(home, meta, rt, at)) {
+      return;
+    }
+    appendEvent(home, host, id, { kind: "turn_start", at });
   }
   writeMeta(home, { ...meta, updatedAt: at });
   appendEvent(home, host, id, { ...signal.event, at });
