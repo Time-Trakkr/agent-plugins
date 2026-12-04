@@ -26,6 +26,7 @@ var NETWORK_BUDGET_MS = 900;
 var STDIN_BUDGET_MS = 300;
 var COMMAND_NETWORK_MS = 5e3;
 var GIT_TIMEOUT_MS = 400;
+var SOCKET_TIMEOUT_MS = 250;
 var CONFIG_TTL_MS = 5 * 6e4;
 var STALE_SESSION_MS = 10 * 6e4;
 var RETRY_WINDOW_MS = 7 * 24 * 60 * 6e4;
@@ -211,6 +212,12 @@ function workspaceAddress(env, home, flag) {
 // packages/agent-cli/src/cloud.ts
 function inClaudeCloud(env) {
   return env.CLAUDE_CODE_REMOTE === "true";
+}
+function inCursorCloud(env) {
+  return typeof env.CURSOR_AGENT_SOCKET === "string" && env.CURSOR_AGENT_SOCKET.length > 0;
+}
+function inCloud(env) {
+  return inClaudeCloud(env) || inCursorCloud(env);
 }
 
 // packages/agent-cli/src/credentials.ts
@@ -414,7 +421,7 @@ function readMapping(root) {
 }
 
 // packages/agent-cli/src/version.ts
-var CLI_VERSION = true ? "1.4.1" : "development";
+var CLI_VERSION = true ? "1.5.0" : "development";
 
 // packages/agent-cli/src/cloud-init.ts
 var MARK = "timetrakkr-cloud";
@@ -774,6 +781,7 @@ function oneLine(text, max = MAX_LINE) {
 var RETRYABLE_STATUSES = /* @__PURE__ */ new Set([401, 403, 408, 425, 429]);
 var MAX_ERROR_LENGTH = 200;
 var MEMBER_ID = /^[0-9a-f-]{36}$/i;
+var SHA256_HEX = /^[0-9a-f]{64}$/;
 var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 async function request(credentials, method, path, signal, body) {
   return fetch(`${credentials.baseUrl}${path}`, {
@@ -818,7 +826,7 @@ function describeThrown(error) {
 }
 function parseBlocked(value) {
   const { id, remote_sha256: remoteSha256, branch_pattern: branchPattern } = value;
-  if (typeof id !== "string" || typeof remoteSha256 !== "string" || !/^[0-9a-f]{64}$/.test(remoteSha256) || branchPattern !== null && typeof branchPattern !== "string") {
+  if (typeof id !== "string" || typeof remoteSha256 !== "string" || !SHA256_HEX.test(remoteSha256) || branchPattern !== null && typeof branchPattern !== "string") {
     return null;
   }
   return { id, blocked: true, branchPattern, remoteSha256 };
@@ -867,11 +875,13 @@ async function fetchConfig(credentials, signal) {
     }
     const name = typeof body.workspace.name === "string" ? body.workspace.name : "";
     const memberId = isRecord(body.member) ? body.member.id : null;
+    const emailSha2562 = isRecord(body.member) ? body.member.email_sha256 : null;
     return {
       ok: true,
       enabled: body.enabled,
       workspaceName: name,
       memberId: typeof memberId === "string" && MEMBER_ID.test(memberId) ? memberId : null,
+      memberEmailSha256: typeof emailSha2562 === "string" && SHA256_HEX.test(emailSha2562) ? emailSha2562 : null,
       // Only meaningful while off.
       offReason: body.enabled ? null : disabledReason(body),
       mappings: parseMappings(body.mappings)
@@ -1022,6 +1032,7 @@ function readCache(home, key) {
     workspaceName: value.workspaceName,
     // Absent from an answer remembered by a version that did not keep it.
     memberId: typeof value.memberId === "string" ? value.memberId : null,
+    memberEmailSha256: typeof value.memberEmailSha256 === "string" ? value.memberEmailSha256 : null,
     offReason: typeof value.offReason === "string" ? value.offReason : null,
     // Written by this program from validated rules, in an owner-only file.
     mappings: value.mappings
@@ -1038,6 +1049,7 @@ function peekConfig(home, credentials, now) {
     enabled: cached.enabled,
     workspaceName: cached.workspaceName,
     memberId: cached.memberId,
+    memberEmailSha256: cached.memberEmailSha256,
     offReason: cached.offReason,
     mappings: cached.mappings
   } : null;
@@ -1047,6 +1059,9 @@ function lastKnownMappings(home, credentials) {
 }
 function lastKnownMemberId(home, credentials) {
   return readCache(home, cacheKey(credentials))?.memberId ?? null;
+}
+function lastKnownMemberEmailSha256(home, credentials) {
+  return readCache(home, cacheKey(credentials))?.memberEmailSha256 ?? null;
 }
 function forgetConfig(home) {
   (0, import_node_fs6.rmSync)(configCachePath(home), { force: true });
@@ -1070,6 +1085,7 @@ async function getConfig(home, credentials, now, signal, renew = null) {
       enabled: fresh.enabled,
       workspaceName: fresh.workspaceName,
       memberId: fresh.memberId,
+      memberEmailSha256: fresh.memberEmailSha256,
       offReason: fresh.offReason,
       mappings: fresh.mappings
     };
@@ -1375,6 +1391,80 @@ function cursorStatusLine(env) {
   return 'Cursor:     only the time from the first to the last tool call of each turn is counted in the CLI; run "timetrakkr cursor setup" to count whole turns';
 }
 
+// packages/agent-cli/src/cursor-cloud.ts
+var import_node_crypto4 = require("node:crypto");
+var import_node_http = require("node:http");
+var TURN_EMAIL_PATH = "/v1/meta-data/turn/user-email";
+var MAX_EMAIL_BYTES = 512;
+function readTurnEmail(socketPath, signal) {
+  return new Promise((done) => {
+    let timer;
+    let settled = false;
+    const finish = (value) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        done(value);
+      }
+    };
+    try {
+      const req = (0, import_node_http.request)(
+        // The host name is ignored by the socket; it is there for HTTP's sake.
+        { socketPath, path: TURN_EMAIL_PATH, method: "GET", host: "cursor-agent", signal },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            finish(null);
+            return;
+          }
+          const chunks = [];
+          let size = 0;
+          res.on("data", (chunk) => {
+            size += chunk.length;
+            if (size > MAX_EMAIL_BYTES) {
+              req.destroy();
+              finish(null);
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => finish(Buffer.concat(chunks).toString("utf8").trim() || null));
+          res.on("error", () => finish(null));
+        }
+      );
+      req.on("error", () => finish(null));
+      timer = setTimeout(() => {
+        req.destroy();
+        finish(null);
+      }, SOCKET_TIMEOUT_MS);
+      req.end();
+    } catch {
+      finish(null);
+    }
+  });
+}
+function emailSha256(email) {
+  const normalized = email?.trim().toLowerCase();
+  return normalized ? (0, import_node_crypto4.createHash)("sha256").update(normalized).digest("hex") : null;
+}
+async function turnEmailSha256(env, payloadEmail, signal) {
+  const socketPath = env.CURSOR_AGENT_SOCKET;
+  const fromSocket = socketPath ? await readTurnEmail(socketPath, signal) : null;
+  return emailSha256(fromSocket) ?? emailSha256(env.CURSOR_USER_EMAIL) ?? emailSha256(payloadEmail);
+}
+function turnRefusal(turnDigest, memberDigest) {
+  if (memberDigest === null) {
+    return "the server does not say whose email the token is for, so nothing is sent from a Cursor cloud agent";
+  }
+  if (turnDigest === null) {
+    return "no email says who submitted this Cursor cloud turn, so nothing is sent for it";
+  }
+  if (turnDigest !== memberDigest) {
+    return "the person who submitted this Cursor cloud turn is not the member the token belongs to, so nothing is sent for it";
+  }
+  return null;
+}
+
 // packages/agent-cli/src/day.ts
 var pad = (n) => String(n).padStart(2, "0");
 function localDay(at) {
@@ -1382,15 +1472,32 @@ function localDay(at) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+// packages/agent-cli/src/error-log.ts
+var import_node_fs8 = require("node:fs");
+function logHookError(home, now, where, error) {
+  try {
+    const path = errorLogPath(home);
+    const message = error instanceof Error ? error.message : "unexpected error";
+    try {
+      if ((0, import_node_fs8.statSync)(path).size > ERROR_LOG_MAX_BYTES) {
+        (0, import_node_fs8.truncateSync)(path);
+      }
+    } catch {
+    }
+    appendPrivateLine(path, `${new Date(now).toISOString()} ${where}: ${message}`);
+  } catch {
+  }
+}
+
 // packages/agent-cli/src/drop.ts
-var import_node_fs10 = require("node:fs");
+var import_node_fs11 = require("node:fs");
 
 // packages/agent-cli/src/identity.ts
-var import_node_crypto4 = require("node:crypto");
+var import_node_crypto5 = require("node:crypto");
 var MEMBER_PREFIX = "member:";
 function memberIdentity(credentials, memberId) {
   const { origin } = new URL(credentials.baseUrl);
-  const digest2 = (0, import_node_crypto4.createHash)("sha256").update(`${origin}
+  const digest2 = (0, import_node_crypto5.createHash)("sha256").update(`${origin}
 ${memberId}`).digest("hex").slice(0, 16);
   return `${MEMBER_PREFIX}${digest2}`;
 }
@@ -1413,7 +1520,7 @@ function isTrackable(home, meta, credentials) {
 }
 
 // packages/agent-cli/src/store.ts
-var import_node_fs8 = require("node:fs");
+var import_node_fs9 = require("node:fs");
 var EVENT_KINDS = ["turn_start", "activity", "wait", "turn_end"];
 function parseEvent(line) {
   try {
@@ -1436,7 +1543,7 @@ function appendEvent(home, host, sessionId, event) {
 function readLog(home, host, sessionId) {
   let raw;
   try {
-    raw = (0, import_node_fs8.readFileSync)(logPath(home, host, sessionId));
+    raw = (0, import_node_fs9.readFileSync)(logPath(home, host, sessionId));
   } catch {
     return { events: [], bytes: 0 };
   }
@@ -1445,7 +1552,7 @@ function readLog(home, host, sessionId) {
 }
 function logSize(home, host, sessionId) {
   try {
-    return (0, import_node_fs8.statSync)(logPath(home, host, sessionId)).size;
+    return (0, import_node_fs9.statSync)(logPath(home, host, sessionId)).size;
   } catch {
     return 0;
   }
@@ -1462,7 +1569,7 @@ function writeMeta(home, meta) {
 }
 function sessionIdsOf(home, host) {
   try {
-    return (0, import_node_fs8.readdirSync)(hostDir(home, host)).filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -".json".length)).filter(isSafeSessionId);
+    return (0, import_node_fs9.readdirSync)(hostDir(home, host)).filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -".json".length)).filter(isSafeSessionId);
   } catch {
     return [];
   }
@@ -1475,15 +1582,15 @@ function listMetas(home) {
 function pruneSessions(home, before) {
   for (const meta of listMetas(home)) {
     if (meta.updatedAt < before) {
-      (0, import_node_fs8.rmSync)(metaPath(home, meta.host, meta.sessionId), { force: true });
-      (0, import_node_fs8.rmSync)(logPath(home, meta.host, meta.sessionId), { force: true });
-      (0, import_node_fs8.rmSync)(tokensPath(home, meta.host, meta.sessionId), { force: true });
+      (0, import_node_fs9.rmSync)(metaPath(home, meta.host, meta.sessionId), { force: true });
+      (0, import_node_fs9.rmSync)(logPath(home, meta.host, meta.sessionId), { force: true });
+      (0, import_node_fs9.rmSync)(tokensPath(home, meta.host, meta.sessionId), { force: true });
     }
   }
 }
 
 // packages/agent-cli/src/hosts/transcript.ts
-var import_node_fs9 = require("node:fs");
+var import_node_fs10 = require("node:fs");
 var NEWLINE = 10;
 function countOf(value, optional) {
   if (value === void 0 && optional) {
@@ -1492,17 +1599,17 @@ function countOf(value, optional) {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
 function readWholeLines(path, offset) {
-  const stat = (0, import_node_fs9.statSync)(path);
+  const stat = (0, import_node_fs10.statSync)(path);
   if (!stat.isFile() || stat.size < offset) {
     return null;
   }
   const length = Math.min(stat.size - offset, TRANSCRIPT_READ_BYTES);
   const buffer = Buffer.alloc(length);
-  const fd = (0, import_node_fs9.openSync)(path, "r");
+  const fd = (0, import_node_fs10.openSync)(path, "r");
   try {
-    (0, import_node_fs9.readSync)(fd, buffer, 0, length, offset);
+    (0, import_node_fs10.readSync)(fd, buffer, 0, length, offset);
   } finally {
-    (0, import_node_fs9.closeSync)(fd);
+    (0, import_node_fs10.closeSync)(fd);
   }
   const end = buffer.lastIndexOf(NEWLINE);
   if (end === -1) {
@@ -1753,7 +1860,7 @@ function dropPending(home, meta) {
     return;
   }
   if (size > meta.syncedBytes) {
-    (0, import_node_fs10.truncateSync)(logPath(home, host, sessionId), meta.syncedBytes);
+    (0, import_node_fs11.truncateSync)(logPath(home, host, sessionId), meta.syncedBytes);
     markTokensUnreliable(home, host, sessionId);
   }
   const last = readLog(home, host, sessionId).events.at(-1);
@@ -1984,7 +2091,7 @@ async function flush(options) {
       item,
       signal,
       options.renew ?? null,
-      inClaudeCloud(env)
+      inCloud(env)
     );
     if (posted.off) {
       forgetConfig(home);
@@ -2106,6 +2213,9 @@ function mapCodexHook(event, payload) {
 
 // packages/agent-cli/src/hosts/cursor.ts
 var AUTO_MODEL = "default";
+function emailOf(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value : void 0;
+}
 function directoryOf(payload) {
   if (typeof payload.cwd === "string" && payload.cwd.length > 0) {
     return payload.cwd;
@@ -2125,13 +2235,15 @@ function mapCursorHook(event, payload) {
   }
   const model = payload.model === AUTO_MODEL ? null : modelOf(payload.model);
   const turnId = isSafeSessionId(payload.generation_id) ? payload.generation_id : void 0;
+  const hostEmail = emailOf(payload.user_email);
   const signal = (kind, durationMs) => ({
     type: "event",
     sessionId,
     cwd,
     event: durationMs === void 0 ? { kind } : { kind, durationMs },
     ...model ? { model } : {},
-    ...turnId ? { turnId } : {}
+    ...turnId ? { turnId } : {},
+    ...hostEmail ? { hostEmail } : {}
   });
   switch (event) {
     case "sessionStart":
@@ -2182,7 +2294,7 @@ function nextSegmentId(segments, rootId) {
 }
 
 // packages/agent-cli/src/login-background.ts
-var import_node_fs11 = require("node:fs");
+var import_node_fs12 = require("node:fs");
 function lockAge(home, now) {
   const value = readJson(loginLockPath(home));
   return isRecord(value) && typeof value.at === "number" ? now - value.at : null;
@@ -2196,15 +2308,15 @@ function takeLoginLock(home, now) {
   const path = loginLockPath(home);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const fd = (0, import_node_fs11.openSync)(path, "wx", 384);
-      (0, import_node_fs11.writeSync)(fd, JSON.stringify({ at: now }));
-      (0, import_node_fs11.closeSync)(fd);
-      return () => (0, import_node_fs11.rmSync)(path, { force: true });
+      const fd = (0, import_node_fs12.openSync)(path, "wx", 384);
+      (0, import_node_fs12.writeSync)(fd, JSON.stringify({ at: now }));
+      (0, import_node_fs12.closeSync)(fd);
+      return () => (0, import_node_fs12.rmSync)(path, { force: true });
     } catch {
       if (loginInProgress(home, now)) {
         return null;
       }
-      (0, import_node_fs11.rmSync)(path, { force: true });
+      (0, import_node_fs12.rmSync)(path, { force: true });
     }
   }
   return null;
@@ -2220,7 +2332,7 @@ function writeLoginLink(home, link) {
   writePrivateJson(loginLinkPath(home), link);
 }
 function clearLoginLink(home) {
-  (0, import_node_fs11.rmSync)(loginLinkPath(home), { force: true });
+  (0, import_node_fs12.rmSync)(loginLinkPath(home), { force: true });
 }
 async function waitForLoginLink(home, now) {
   const deadline = Date.now() + LOGIN_LINK_WAIT_MS;
@@ -2477,6 +2589,10 @@ function newMeta(host, sessionId, cwd) {
 function refreshesContext(signal) {
   return signal.type === "session_start" || signal.type === "event" && signal.event.kind === "turn_start";
 }
+var CLOUD_CHECKPOINT_MS = 15e3;
+function cloudCheckpointDue(env, host, signal, meta, at) {
+  return host === "cursor" && inCursorCloud(env) && signal.type === "event" && signal.event.kind === "activity" && at - (meta.checkpointAt ?? 0) >= CLOUD_CHECKPOINT_MS;
+}
 function reachesServer(signal) {
   return signal.type !== "event" || signal.event.kind === "turn_start" || signal.event.kind === "turn_end";
 }
@@ -2567,14 +2683,48 @@ function readTokens(run2, meta) {
     modelFrom(hookSignal) ?? meta.model
   );
 }
-function unopenedTurn(home, host, hookSignal) {
-  if (hookSignal.type !== "event" || hookSignal.event.kind !== "activity" || hookSignal.turnId === void 0 || readMeta(home, host, hookSignal.sessionId)?.turnId === hookSignal.turnId) {
+function unopenedTurn(rt, home, host, hookSignal) {
+  if (hookSignal.type !== "event" || hookSignal.event.kind !== "activity") {
+    return null;
+  }
+  const meta = readMeta(home, host, hookSignal.sessionId);
+  if (hookSignal.turnId === void 0 || meta?.turnId === hookSignal.turnId) {
+    return null;
+  }
+  if (meta && host === "cursor" && inCursorCloud(rt.env) && justPrompted(home, host, meta)) {
+    writeMeta(home, { ...meta, turnId: hookSignal.turnId });
     return null;
   }
   return { ...hookSignal, event: { kind: "turn_start" } };
 }
+function justPrompted(home, host, meta) {
+  return readLog(home, host, meta.sessionId).events.at(-1)?.kind === "turn_start";
+}
 function isOpenAlready(home, host, hookSignal) {
   return hookSignal.type === "event" && hookSignal.event.kind === "turn_start" && hookSignal.turnId !== void 0 && readMeta(home, host, hookSignal.sessionId)?.turnId === hookSignal.turnId;
+}
+async function isSomebodyElsesTurn(run2, meta, config) {
+  const { rt, home, host, hookSignal, credentials, at, signal } = run2;
+  if (host !== "cursor" || !inCursorCloud(rt.env) || hookSignal.type !== "event") {
+    return false;
+  }
+  const opening = hookSignal.event.kind === "turn_start";
+  let turnDigest;
+  if (opening) {
+    turnDigest = await turnEmailSha256(rt.env, hookSignal.hostEmail, signal);
+    writeMeta(home, { ...meta, turnEmailSha256: turnDigest });
+  } else if (hookSignal.event.kind === "turn_end") {
+    turnDigest = meta.turnEmailSha256 ?? null;
+  } else {
+    const sameTurn = (hookSignal.turnId ?? meta.turnId) === meta.turnId;
+    turnDigest = sameTurn ? meta.turnEmailSha256 ?? null : null;
+  }
+  const memberDigest = config?.ok ? config.memberEmailSha256 : credentials.ok ? lastKnownMemberEmailSha256(home, credentials.credentials) : null;
+  const refusal = turnRefusal(turnDigest, memberDigest);
+  if (refusal && opening) {
+    logHookError(home, at, "hook cursor", new Error(refusal));
+  }
+  return refusal !== null;
 }
 async function handleHook(rt, host, event, signal = AbortSignal.timeout(NETWORK_BUDGET_MS)) {
   const at = rt.now();
@@ -2591,7 +2741,7 @@ async function handleHook(rt, host, event, signal = AbortSignal.timeout(NETWORK_
   if (isOpenAlready(home, host, hookSignal)) {
     return;
   }
-  const opened = unopenedTurn(home, host, hookSignal);
+  const opened = unopenedTurn(rt, home, host, hookSignal);
   if (opened) {
     await handleSignal(rt, host, opened, at, signal);
   }
@@ -2606,11 +2756,19 @@ async function handleSignal(rt, host, hookSignal, at, signal) {
   const { meta, config, couldTrack } = await load(run2);
   const switchedOff = config?.ok === true && !config.enabled;
   const recording = isTrackable(home, meta, credentials) && !switchedOff;
+  if (recording && await isSomebodyElsesTurn(run2, meta, config)) {
+    return;
+  }
   if (hookSignal.type === "event" && recording) {
     appendEvent(home, host, meta.sessionId, { ...hookSignal.event, at });
   }
-  if (!reachesServer(hookSignal)) {
+  const checkpoint = recording && cloudCheckpointDue(rt.env, host, hookSignal, meta, at);
+  if (!reachesServer(hookSignal) && !checkpoint) {
     return;
+  }
+  if (recording && host === "cursor" && inCursorCloud(rt.env)) {
+    const current = readMeta(home, host, meta.sessionId) ?? meta;
+    writeMeta(home, { ...current, checkpointAt: at });
   }
   if (recording) {
     readTokens(run2, meta);
@@ -2781,23 +2939,6 @@ async function printStatus(rt) {
   return 0;
 }
 
-// packages/agent-cli/src/error-log.ts
-var import_node_fs12 = require("node:fs");
-function logHookError(home, now, where, error) {
-  try {
-    const path = errorLogPath(home);
-    const message = error instanceof Error ? error.message : "unexpected error";
-    try {
-      if ((0, import_node_fs12.statSync)(path).size > ERROR_LOG_MAX_BYTES) {
-        (0, import_node_fs12.truncateSync)(path);
-      }
-    } catch {
-    }
-    appendPrivateLine(path, `${new Date(now).toISOString()} ${where}: ${message}`);
-  } catch {
-  }
-}
-
 // packages/agent-cli/src/estimate.ts
 var UNITS = [
   { flag: "--weeks", word: "week", hours: DAYS_PER_WEEK * HOURS_PER_DAY },
@@ -2887,11 +3028,11 @@ function recordEstimate(rt, args) {
 }
 
 // packages/agent-cli/src/login.ts
-var import_node_crypto5 = require("node:crypto");
+var import_node_crypto6 = require("node:crypto");
 var import_node_os3 = require("node:os");
 
 // packages/agent-cli/src/login-listener.ts
-var import_node_http = require("node:http");
+var import_node_http2 = require("node:http");
 var STYLE = "body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem;color:#1a1a1a}h1{font-size:1.4rem}";
 var PAGE = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title><meta name="viewport" content="width=device-width, initial-scale=1"><style>${STYLE}</style></head><body><h1>${title}</h1><p>${body}</p></body></html>`;
 var PAGES = {
@@ -2932,7 +3073,7 @@ function closeServer(server) {
 }
 async function startLoginListener() {
   let handler = (_req, res) => respond(res, 404, PAGES.notFound);
-  const server = (0, import_node_http.createServer)((req, res) => handler(req, res));
+  const server = (0, import_node_http2.createServer)((req, res) => handler(req, res));
   await new Promise((done, fail) => {
     server.once("error", fail);
     server.listen(0, "127.0.0.1", done);
@@ -3156,7 +3297,7 @@ function authorizeUrl(endpoints, clientId, redirectUri, state, codeVerifier) {
     redirect_uri: redirectUri,
     scope: "agent",
     state,
-    code_challenge: (0, import_node_crypto5.createHash)("sha256").update(codeVerifier).digest("base64url"),
+    code_challenge: (0, import_node_crypto6.createHash)("sha256").update(codeVerifier).digest("base64url"),
     code_challenge_method: "S256"
   }).toString();
   return url.toString();
@@ -3218,8 +3359,8 @@ async function signIn(rt, options, onLink = () => void 0) {
       rt.err(`Could not start sign-in with ${origin}: ${client.error}.`);
       return 1;
     }
-    const state = (0, import_node_crypto5.randomBytes)(24).toString("base64url");
-    const codeVerifier = (0, import_node_crypto5.randomBytes)(48).toString("base64url");
+    const state = (0, import_node_crypto6.randomBytes)(24).toString("base64url");
+    const codeVerifier = (0, import_node_crypto6.randomBytes)(48).toString("base64url");
     const url = authorizeUrl(endpoints, client.clientId, listener.redirectUri, state, codeVerifier);
     onLink(url);
     rt.out(
@@ -3365,7 +3506,7 @@ async function logout(rt) {
 }
 
 // packages/agent-cli/src/renew.ts
-var import_node_crypto6 = require("node:crypto");
+var import_node_crypto7 = require("node:crypto");
 var import_node_fs13 = require("node:fs");
 var sleep2 = (ms) => new Promise((done) => setTimeout(done, ms));
 function tryTakeLock(path, owner) {
@@ -3387,7 +3528,7 @@ function clearStaleLock(path) {
 async function takeLock(home, signal) {
   ensurePrivateDir(home);
   const path = authLockPath(home);
-  const owner = `${process.pid}-${(0, import_node_crypto6.randomBytes)(8).toString("hex")}`;
+  const owner = `${process.pid}-${(0, import_node_crypto7.randomBytes)(8).toString("hex")}`;
   while (!signal.aborted) {
     if (tryTakeLock(path, owner)) {
       return owner;
